@@ -96,10 +96,12 @@ A paragraph is the text between **empty lines**. A line with only spaces or tabs
 
 Choose the **Mode** of a project on the left.
 
-- **Chunked** (the default): one paragraph, or group of joined paragraphs, at a time, with a preview of the next one. **Space** goes to the next, **Backspace** back. Order, Play (difficulty runs), joining, rating, edit mode and the time estimate from your last three paragraphs all belong to this mode.
-- **Continuous:** the whole text in one long page, in the order of the file, at the reading text's size, font and brightness. Scroll it yourself with the **arrow keys**, **Page Up / Page Down** (or **→ / ←**, or **Space** / **Shift-Space**), **Home / End**, or the scroll wheel. The arrow keys and Page Up / Down scroll smoothly, also when you hold them. **Page Up / Down scroll** on the left sets how far a page goes: 100% (the default) is most of the window, down to 10%. **Scroll speed** sets how fast the smooth scrolling glides, from 1× (the default) to 2×. The bar at the bottom shows how far you are, by words. (The time estimate is only shown in Chunked mode, where your speed is measured.) Order, Play and joining don't apply, so they're greyed out, and rating is done in Chunked mode. **E** opens the whole text in one editor, scrolled to where you were, with the cursor at the start of the paragraph you were reading. **Esc** saves the file, and reading goes on at the paragraph where the cursor is. Reaching the end doesn't stop the reading; press **P** or **Esc** when you're done.
+- **Chunked** (the default): one paragraph, or group of joined paragraphs, at a time, with a preview of the next one. **Space**, **↓** or **→** goes to the next, **Backspace**, **↑** or **←** back. Order, Play (difficulty runs), joining, rating, edit mode and the time estimate from your last three paragraphs all belong to this mode.
+- **Continuous:** the whole text in one long page, in the order of the file, at the reading text's size, font and brightness. Scroll it yourself with the **arrow keys**, **Page Up / Page Down** (or **→ / ←**, or **Space** / **Shift-Space**), **Home / End**, or the scroll wheel. The arrow keys and Page Up / Down scroll smoothly, also when you hold them. **Page Up / Down scroll** on the left sets how far a page goes: 100% (the default) is most of the window, down to 10%. **Scroll speed** sets how fast the smooth scrolling glides, from 1× (the default) to 2×. The bar at the bottom shows how far you are, by words. (The time estimate is only shown in Chunked mode, where your speed is measured.) Order, Play and joining don't apply, so they're greyed out, and rating is done in Chunked mode. **E** opens the whole text in one editor, scrolled to where you were, with the cursor at the start of the paragraph you were reading (or, if you clicked a word, with that word selected). **Esc** saves the file, and reading goes on at the paragraph where the cursor is. Reaching the end doesn't stop the reading; press **P** or **Esc** when you're done.
 
 In Chunked mode, **Position** sets where the paragraph sits while reading: **Centered** (the default), in the middle of the window so you look straight ahead, with the next-paragraph preview below it; or **Top**. A paragraph taller than the window starts at the top and scrolls.
+
+**Auto scroll** (Continuous mode): click **▶ Auto scroll** in the bar at the bottom (or press **A**) and the text scrolls slowly by itself, starting where you are. The slider next to it sets the speed, from 2 to 50 lines per minute (20 to start with); it changes the speed right away, also while scrolling, and each project remembers its own. You can still scroll yourself while it runs (it goes on from there). The text moves smoothly, by fractions of a pixel, even at slow speeds. It waits while the Study panel is open (the button is greyed out then) and while you scroll with the keys, the wheel or the trackpad, goes on into the next chapter of a book, and stops at the end of a text, when you press the button or **A** again, or when you pause the reading.
 
 Each mode remembers its own place, so switching modes doesn't lose either. The mode can't be changed while reading (pause first).
 
@@ -121,8 +123,9 @@ In `.md` files, headings, **bold**, *italics*, `code` and quotes are shown forma
 |---|---|
 | **P** | Play, pause, or resume |
 | **↑ ↓ / Page Up, Page Down (or → ←) / Home, End** | Scroll (Continuous mode) |
-| **Space** | Next paragraph (after the last one: finish); in Continuous mode, scroll a page |
-| **Backspace** | Previous paragraph |
+| **A** | Auto scroll on or off (Continuous mode) |
+| **Space** / **↓** / **→** | Next paragraph (after the last one: finish); in Continuous mode, scroll |
+| **Backspace** / **↑** / **←** | Previous paragraph (Chunked mode) |
 | **E** | Edit the paragraph on screen (only while reading) |
 | **1** / **2** / **3** | Rate the paragraph on screen Easy / Normal / Hard (press the same key again to clear it) |
 | **F** | Fullscreen |
@@ -146,6 +149,7 @@ While reading (Chunked or Continuous), **click a word**. The **Study** panel ope
 
 - Definitions come from your **Mac's own dictionaries**, the same ones the Dictionary app uses (choose them in Dictionary → Settings). This works offline, and finds forms like "running" under "run". **Open in Dictionary** shows the full entry in the Dictionary app.
 - When the Mac's dictionaries have nothing for a word, the app asks a free online English dictionary ([dictionaryapi.dev](https://dictionaryapi.dev)); then only that word is sent over the internet.
+- A long definition scrolls on its own. Below it, **Synonyms** lists other words with the same meaning, grouped by part of speech; click one to look that word up. Synonyms come from the free [Datamuse](https://www.datamuse.com/api/) word service (or the online dictionary above when Datamuse has none), so they need an internet connection: only the word is sent.
 
 ### Spelling and grammar
 
@@ -160,7 +164,7 @@ Both use your Mac's own checker (the one TextEdit uses), offline, in the languag
 
 ### Editing a paragraph
 
-While reading, press **E** to edit the paragraph on screen (in Continuous mode: the whole text); this is the only way into edit mode. Change the text, then press **Esc**: the change is saved to the file, and you're back to reading.
+While reading, press **E** to edit the paragraph on screen (in Continuous mode: the whole text); this is the only way into edit mode. If you clicked a word first (the one marked for the Study panel), that word is selected in the editor, ready to retype. Change the text, then press **Esc**: the change is saved to the file, and you're back to reading.
 
 - In Chunked mode, while you edit, the timer for that paragraph is reset and stopped; after the edit, it starts over from zero. The edited paragraph could be completely different, so its earlier reading time doesn't count.
 - An empty line in your edit starts a new paragraph; removing all the text removes the paragraph. Your place in the reading is kept, also in shuffled and difficulty runs. The joining is redone, so the edited text may end up on the same screen as a neighbor.

@@ -83,6 +83,9 @@ DEFAULT_PAGE_SCROLL = 100
 # Continuous mode: speed of the smooth scrolling with the keys (1× = the standard glide).
 SCROLL_SPEED_RANGE = (1.0, 2.0)
 DEFAULT_SCROLL_SPEED = 1.0
+# Continuous mode: auto scroll speed, in lines per minute.
+AUTO_SCROLL_SPEED_RANGE = (2, 50)
+DEFAULT_AUTO_SCROLL_SPEED = 20
 DEFAULT_WORDS_PER_MINUTE = 150
 # Paragraphs are joined with the ones after them as long as the total stays below this many words.
 DEFAULT_JOIN_BELOW_WORDS = 30
@@ -386,6 +389,7 @@ def build_default_configuration():
         "lastTextBrightness": DEFAULT_TEXT_BRIGHTNESS,
         "lastPageScroll": DEFAULT_PAGE_SCROLL,
         "lastScrollSpeed": DEFAULT_SCROLL_SPEED,
+        "lastAutoScrollSpeed": DEFAULT_AUTO_SCROLL_SPEED,
         "lastTextDirectory": "",
         # Each project reads one text file and keeps its own name, settings, place and difficulty ratings.
         # Projects stay when their tab is closed; they are only removed by deleting them on the home screen.
@@ -513,6 +517,7 @@ def normalize_project(raw_project):
         "textBrightness": normalize_whole_number(raw_project.get("textBrightness"), TEXT_BRIGHTNESS_RANGE, DEFAULT_TEXT_BRIGHTNESS),
         "pageScroll": normalize_whole_number(raw_project.get("pageScroll"), PAGE_SCROLL_RANGE, DEFAULT_PAGE_SCROLL),
         "scrollSpeed": normalize_scroll_speed(raw_project.get("scrollSpeed")),
+        "autoScrollSpeed": normalize_whole_number(raw_project.get("autoScrollSpeed"), AUTO_SCROLL_SPEED_RANGE, DEFAULT_AUTO_SCROLL_SPEED),
         "joinBelowWords": normalize_join_below_words(raw_project.get("joinBelowWords"), DEFAULT_JOIN_BELOW_WORDS),
         "difficulty": raw_project.get("difficulty") if raw_project.get("difficulty") in DIFFICULTY_FILTER_CHOICES else "all",
         "position": normalize_reading_position(raw_project.get("position")),
@@ -532,6 +537,7 @@ def normalize_configuration(raw_configuration):
     configuration["syncReaderFont"] = raw_configuration.get("syncReaderFont", True) is not False
     configuration["spellCheck"] = raw_configuration.get("spellCheck", True) is not False
     configuration["lastScrollSpeed"] = normalize_scroll_speed(raw_configuration.get("lastScrollSpeed"))
+    configuration["lastAutoScrollSpeed"] = normalize_whole_number(raw_configuration.get("lastAutoScrollSpeed"), AUTO_SCROLL_SPEED_RANGE, DEFAULT_AUTO_SCROLL_SPEED)
     try:
         words_per_minute = float(raw_configuration.get("lastWordsPerMinute", DEFAULT_WORDS_PER_MINUTE))
         if 20 <= words_per_minute <= 1500:
@@ -1141,6 +1147,82 @@ def define_word(raw_word):
     return result
 
 
+_synonym_cache = {}
+SYNONYM_PART_NAMES = {"n": "noun", "v": "verb", "adj": "adjective", "adv": "adverb"}
+MAXIMUM_SYNONYMS = 60
+
+
+def fetch_json(address):
+    """A small JSON request; raises urllib.error.HTTPError, OSError or ValueError when it fails."""
+    request = urllib.request.Request(address, headers={"User-Agent": f"{APPLICATION_NAME}/{APPLICATION_VERSION}"})
+    with urllib.request.urlopen(request, timeout=6) as response:
+        return json.load(response)
+
+
+def synonyms_from_datamuse(term):
+    """Synonyms from the free Datamuse word service, grouped by part of speech; None when it can't be reached."""
+    address = "https://api.datamuse.com/words?md=p&max=" + str(MAXIMUM_SYNONYMS) + "&rel_syn=" + urllib.parse.quote(term)
+    try:
+        entries = fetch_json(address)
+    except (OSError, ValueError):
+        return None
+    groups = {}
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("word"), str):
+            continue
+        tags = [tag for tag in entry.get("tags", []) if tag in SYNONYM_PART_NAMES]
+        part = SYNONYM_PART_NAMES[tags[0]] if tags else ""
+        groups.setdefault(part, []).append(entry["word"])
+    ordered_parts = sorted(groups, key=lambda part: part == "")   # words without a part of speech last
+    return [{"partOfSpeech": part, "words": groups[part]} for part in ordered_parts]
+
+
+def synonyms_from_free_dictionary(term):
+    """Synonyms listed by dictionaryapi.dev, grouped by part of speech; None when it can't be reached."""
+    try:
+        entries = fetch_json("https://api.dictionaryapi.dev/api/v2/entries/en/" + urllib.parse.quote(term))
+    except urllib.error.HTTPError as http_error:
+        return [] if http_error.code == 404 else None
+    except (OSError, ValueError):
+        return None
+    groups = {}
+    for entry in entries if isinstance(entries, list) else []:
+        for meaning in entry.get("meanings", []) if isinstance(entry, dict) else []:
+            if not isinstance(meaning, dict):
+                continue
+            words = groups.setdefault(str(meaning.get("partOfSpeech", "")), [])
+            found = list(meaning.get("synonyms", []))
+            for definition in meaning.get("definitions", []):
+                if isinstance(definition, dict):
+                    found.extend(definition.get("synonyms", []))
+            for word in found:
+                if isinstance(word, str) and word not in words:
+                    words.append(word)
+    return [{"partOfSpeech": part, "words": words[:MAXIMUM_SYNONYMS]} for part, words in groups.items() if words]
+
+
+def find_synonyms(raw_word):
+    """Synonyms of a clicked word, for the Study panel. These need the internet (the Mac has no thesaurus API)."""
+    word = re.sub(r"\s+", " ", str(raw_word or "")).strip().strip("'’\"“”-–—.,;:!?()[]{}")[:MAXIMUM_LOOKUP_LENGTH]
+    word = re.sub(r"['’]s$", "", word).lower()
+    if not word:
+        raise UserFacingError("No word to look up.")
+    if word in _synonym_cache:
+        return _synonym_cache[word]
+    groups = synonyms_from_datamuse(word)
+    source = "Datamuse"
+    if not groups:
+        backup_groups = synonyms_from_free_dictionary(word)
+        if backup_groups:
+            groups, source = backup_groups, "Free Dictionary (dictionaryapi.dev)"
+        elif groups is None and backup_groups is None:
+            return {"available": False, "word": word, "groups": [],
+                    "message": "Synonyms need an internet connection, and the word services couldn't be reached."}
+    result = {"available": True, "word": word, "groups": groups or [], "source": source}
+    _synonym_cache[word] = result
+    return result
+
+
 # --------------------------------------------------------------------------------------------
 # Spelling and grammar (macOS's own checker, offline)
 # --------------------------------------------------------------------------------------------
@@ -1330,7 +1412,7 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
                 with self.server.configuration_lock:
                     configuration = load_configuration()
                     configuration.update({key: value for key, value in request_body.items()
-                                          if key in ("theme", "uiFont", "readerFont", "syncReaderFont", "spellCheck", "lastScrollSpeed", "lastWordsPerMinute", "lastJoinBelowWords", "lastFontSize", "lastTextBrightness", "lastPageScroll",
+                                          if key in ("theme", "uiFont", "readerFont", "syncReaderFont", "spellCheck", "lastScrollSpeed", "lastAutoScrollSpeed", "lastWordsPerMinute", "lastJoinBelowWords", "lastFontSize", "lastTextBrightness", "lastPageScroll",
                                                      "projects", "openProjectIds", "selectedProjectId")})
                     save_configuration(normalize_configuration(configuration))
                 self.send_json({"ok": True})
@@ -1358,6 +1440,9 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
 
             elif request_path == "/api/define":
                 self.send_json(define_word(request_body.get("word")))
+
+            elif request_path == "/api/synonyms":
+                self.send_json(find_synonyms(request_body.get("word")))
 
             elif request_path == "/api/open-dictionary":
                 term = str(request_body.get("word", "")).strip()[:MAXIMUM_LOOKUP_LENGTH]
@@ -2068,6 +2153,13 @@ html[data-theme="rosepine"] {
 }
 .paragraph-part + .paragraph-part { margin-top: 0.6em; }
 .chapter-list .chapter-title { -webkit-line-clamp: 2; font-weight: 600; }
+.auto-scroll-row { display: flex; align-items: center; gap: 14px; }
+.auto-scroll-row .reading-progress-track { flex: 1; }
+.auto-scroll-controls { display: flex; align-items: center; gap: 8px; flex: none; margin: 0; }
+.auto-scroll-controls input[type=range] { width: 120px; margin: 0; }
+.auto-scroll-value { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 72px; }
+#auto-scroll-button { min-width: 118px; }
+#auto-scroll-button.running { background: color-mix(in srgb, var(--accent) 22%, transparent); box-shadow: inset 0 0 0 1px var(--accent); color: var(--text); }
 .chapter-step { margin: 12px 0 0; }
 .chapter-step-back { margin: 0 0 18px; }
 .continuous-end .chapter-step { margin-top: 10px; }
@@ -2097,6 +2189,16 @@ body.is-reading .content-column.with-study .reading-view { flex: 1; min-width: 0
 .study-close { width: 26px; height: 26px; padding: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 16px; line-height: 1; }
 .study-close:hover { background: var(--row-hover); color: var(--text); }
 .study-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 16px; font-size: 13px; line-height: 1.55; }
+.study-body.with-synonyms { display: flex; flex-direction: column; overflow: hidden; }
+.study-definition { flex: 0 1 auto; min-height: 60px; overflow-y: auto; margin-right: -8px; padding-right: 8px; }
+.study-synonyms { flex: none; max-height: 40%; overflow-y: auto; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--panel-border); }
+.study-synonyms .section-title { display: block; margin-bottom: 6px; }
+.synonym-group { margin-bottom: 8px; }
+.synonym-group .definition-part { display: block; margin-bottom: 4px; }
+.synonym-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.synonym { padding: 2px 8px; border-radius: 999px; background: var(--row-hover); color: var(--text); font-size: 12px; line-height: 1.5; border: none; cursor: pointer; }
+.synonym:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.study-synonyms .study-source { margin-top: 6px; padding-top: 0; border-top: none; }
 .study-word { font-size: 22px; font-weight: 650; margin: 2px 0 8px; word-break: break-word; }
 .definition-headword { font-weight: 650; }
 .definition-pronunciation { color: var(--muted); }
@@ -2115,6 +2217,7 @@ body.is-reading .content-column.with-study .reading-view { flex: 1; min-width: 0
 /* Continuous mode */
 .continuous-scroll { position: relative; scroll-behavior: auto; }
 .continuous-column { position: static; }
+.continuous-column.auto-scrolling { will-change: transform; }
 .continuous-paragraph {
   font-family: var(--reader-font); font-size: var(--reading-size); line-height: 1.5; word-wrap: break-word;
   opacity: var(--reading-brightness); margin: 0 0 0.9em;
@@ -2708,6 +2811,7 @@ async function saveSessionNow() {
       syncReaderFont: state.configuration.syncReaderFont !== false,
       spellCheck: state.configuration.spellCheck !== false,
       lastScrollSpeed: state.configuration.lastScrollSpeed || 1,
+      lastAutoScrollSpeed: state.configuration.lastAutoScrollSpeed || 20,
       lastWordsPerMinute: state.configuration.lastWordsPerMinute,
       selectedProjectId: state.selectedTabId || "",
       openProjectIds: state.tabs.map(tab => tab.id),
@@ -2720,7 +2824,7 @@ async function saveSessionNow() {
         createdAt: project.createdAt, lastOpenedAt: project.lastOpenedAt, difficultyRatings: project.difficultyRatings, spellIgnore: project.spellIgnore,
         order: project.order, fontSize: project.fontSize, textBrightness: project.textBrightness,
         joinBelowWords: project.joinBelowWords, difficulty: project.difficulty, position: project.position,
-        readingMode: project.readingMode, continuousPosition: project.continuousPosition, pageScroll: project.pageScroll, textPosition: project.textPosition, scrollSpeed: project.scrollSpeed,
+        readingMode: project.readingMode, continuousPosition: project.continuousPosition, pageScroll: project.pageScroll, textPosition: project.textPosition, scrollSpeed: project.scrollSpeed, autoScrollSpeed: project.autoScrollSpeed,
       })),
     });
   } catch (requestError) {
@@ -2748,6 +2852,8 @@ function createTab(savedTab) {
     order: savedTab.order || "linear",
     fontSize: Number.isInteger(savedTab.fontSize) ? savedTab.fontSize
       : OLD_TEXT_SIZE_PIXELS[savedTab.textSize] || (state.configuration && state.configuration.lastFontSize) || 30,
+    autoScrollSpeed: Number.isInteger(savedTab.autoScrollSpeed) ? Math.min(savedTab.autoScrollSpeed, 50)
+      : (state.configuration && state.configuration.lastAutoScrollSpeed) || 20,   // Continuous: auto scroll, lines per minute
     scrollSpeed: typeof savedTab.scrollSpeed === "number" ? savedTab.scrollSpeed
       : (state.configuration && state.configuration.lastScrollSpeed) || 1,   // Continuous: speed of the key glide
     pageScroll: Number.isInteger(savedTab.pageScroll) ? savedTab.pageScroll
@@ -3352,6 +3458,7 @@ function buildKeysSection(tab) {
     [["↑", "↓"], "Scroll"],
     [["PgUp", "PgDn"], "Scroll a page (also ← → and Space)"],
     [["Home", "End"], tab && tab.isEpub ? "Start or end of the chapter" : "Start or end of the text"],
+    [["A"], "Auto scroll on or off"],
     tab && tab.isEpub ? [["PgDn"], "At a chapter's end: the next chapter (PgUp at its top: the previous one)"] : null,
     tab && tab.isEpub ? null : [["E"], "Edit the whole text (while reading)"],
     [["Esc"], "Save an edit, leave fullscreen, or pause"],
@@ -3360,8 +3467,8 @@ function buildKeysSection(tab) {
     [["Click"], "A word: look it up; an underlined one: fix it"],
   ].filter(Boolean) : [
     [["P"], "Play or pause"],
-    [["Space"], "Next paragraph"],
-    [["⌫"], "Previous paragraph"],
+    [["Space", "↓", "→"], "Next paragraph"],
+    [["⌫", "↑", "←"], "Previous paragraph"],
     [["1", "2", "3"], "Rate easy, normal, hard"],
     [["E"], "Edit the paragraph (while reading)"],
     [["Esc"], "Save an edit, leave fullscreen, or pause"],
@@ -3593,17 +3700,52 @@ function highlightWord(wordRange) {
 }
 
 async function openStudy(word) {
-  state.study = { word, status: "loading", result: null };
+  state.study = { word, status: "loading", result: null, synonyms: { status: "loading" } };
   renderStudyPanel();
+  loadSynonyms(word);
   try {
     const result = await callApi("/api/define", { word });
     if (!state.study || state.study.word !== word) return;   // another word was clicked meanwhile
-    state.study = { word, status: "done", result };
+    state.study = { ...state.study, status: "done", result };
   } catch (requestError) {
     if (!state.study || state.study.word !== word) return;
-    state.study = { word, status: "error", result: { message: requestError.message } };
+    state.study = { ...state.study, status: "error", result: { message: requestError.message } };
   }
   renderStudyPanel();
+}
+
+async function loadSynonyms(word) {
+  let synonyms;
+  try {
+    const result = await callApi("/api/synonyms", { word });
+    synonyms = { status: result.available ? "done" : "error", ...result };
+  } catch (requestError) {
+    synonyms = { status: "error", message: requestError.message };
+  }
+  if (!state.study || state.study.word !== word || state.study.kind === "issue") return;
+  state.study = { ...state.study, synonyms };
+  renderStudyPanel();
+}
+
+function buildSynonymsSection(synonyms) {
+  const content = [createElement("span", { className: "section-title", text: "Synonyms" })];
+  if (!synonyms || synonyms.status === "loading") {
+    content.push(createElement("p", { className: "help", text: "Looking for synonyms…" }));
+  } else if (synonyms.status === "error") {
+    content.push(createElement("p", { className: "help", text: synonyms.message || "Synonyms couldn't be looked up." }));
+  } else if (!synonyms.groups.length) {
+    content.push(createElement("p", { className: "help", text: "No synonyms found." }));
+  } else {
+    for (const group of synonyms.groups) {
+      content.push(createElement("div", { className: "synonym-group" }, [
+        group.partOfSpeech ? createElement("span", { className: "definition-part", text: group.partOfSpeech }) : null,
+        createElement("div", { className: "synonym-list" }, group.words.map(word =>
+          createElement("button", { className: "synonym", text: word, title: `Look up “${word}”`, onClick: () => openStudy(word) }))),
+      ]));
+    }
+    content.push(createElement("div", { className: "study-source" }, createElement("span", { text: `Synonyms from ${synonyms.source}` })));
+  }
+  return createElement("div", { className: "study-synonyms" }, content);
 }
 
 function closeStudy() {
@@ -3614,6 +3756,7 @@ function closeStudy() {
     document.querySelectorAll(".study-panel, .study-highlight").forEach(item => item.remove());
     const contentColumn = element("content-column");
     if (contentColumn) contentColumn.classList.remove("with-study");
+    updateAutoScrollButton();
   });
 }
 
@@ -3635,15 +3778,20 @@ function formatDictionaryText(text) {
 
 function buildStudyContent(study) {
   if (study.kind === "issue") return buildSpellIssueContent(study);
-  const content = [createElement("div", { className: "study-word", text: study.word })];
+  const content = [];
+  const finish = () => [
+    createElement("div", { className: "study-word", text: study.word }),
+    createElement("div", { className: "study-definition" }, content),
+    buildSynonymsSection(study.synonyms),
+  ];
   if (study.status === "loading") {
     content.push(createElement("p", { className: "help", text: "Looking it up…" }));
-    return content;
+    return finish();
   }
   const result = study.result || {};
   if (study.status === "error" || !result.found) {
     content.push(createElement("p", { className: "help", text: result.message || "No definition found." }));
-    return content;
+    return finish();
   }
   if (result.word && result.word.toLowerCase() !== study.word.toLowerCase()) {
     content.push(createElement("p", { className: "help", text: `Showing “${result.word}”.` }));
@@ -3667,23 +3815,28 @@ function buildStudyContent(study) {
     sourceRow.push(createElement("button", { className: "small", text: "Open in Dictionary", onClick: () => callApi("/api/open-dictionary", { word: result.word }).catch(() => {}) }));
   }
   content.push(createElement("div", { className: "study-source" }, sourceRow));
-  return content;
+  return finish();
 }
 
 /** Shows (or refreshes) the Study panel beside the reading text, while reading. */
 function renderStudyPanel() {
   const contentColumn = element("content-column");
+  const oldDefinition = document.querySelector(".study-panel .study-definition");
+  const keptScroll = oldDefinition && oldDefinition.dataset.word === (state.study && state.study.word) ? oldDefinition.scrollTop : 0;
   document.querySelectorAll(".study-panel").forEach(panel => panel.remove());
   if (!contentColumn) return;
   contentColumn.classList.toggle("with-study", Boolean(state.study && state.isReading));
+  updateAutoScrollButton();
   if (!state.study || !state.isReading) return;
   contentColumn.append(createElement("aside", { className: "study-panel", "aria-label": "Study" }, [
     createElement("div", { className: "study-header" }, [
       createElement("span", { className: "section-title", text: "Study" }),
       createElement("button", { className: "study-close", text: "×", title: "Close (Esc)", onClick: closeStudy }),
     ]),
-    createElement("div", { className: "study-body" }, buildStudyContent(state.study)),
+    createElement("div", { className: "study-body" + (state.study.kind === "issue" ? "" : " with-synonyms") }, buildStudyContent(state.study)),
   ]));
+  const definition = contentColumn.querySelector(".study-panel .study-definition");
+  if (definition) { definition.dataset.word = state.study.word; definition.scrollTop = keptScroll; }
 }
 
 // A click on a word in the reading text (Chunked or Continuous) opens the Study panel for it.
@@ -3998,6 +4151,7 @@ function startReading(startPosition) {
 /** Pauses: leaves play mode but keeps the position, so P continues where you were. */
 function stopReading() {
   if (isBlockedByEditing()) return;
+  stopAutoScroll();
   closeStudy();
   state.isReading = false;
   document.body.classList.remove("is-reading");
@@ -4089,12 +4243,77 @@ function rateCurrentParagraph(difficulty) {
 // ---------------------------------------------------------------- edit mode (E while reading, Esc to save)
 
 /** Opens the paragraph on screen for editing. Its timer is reset and stays stopped until the edit is saved. */
+/**
+ * The word marked by a click (the Study panel's word), as a place in the file: its paragraph, the word, and which
+ * occurrence of that word in the paragraph it is. Edit mode uses this to select the same word in the editor.
+ */
+function markedWordPlace(tab) {
+  if (!studyRange || !studyRange.startContainer.isConnected || !tab) return null;
+  const node = studyRange.startContainer;
+  const parentElement = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  if (!parentElement) return null;
+  let paragraphElement = null;
+  let fileIndex = null;
+  if (isContinuous(tab)) {
+    paragraphElement = parentElement.closest(".continuous-paragraph");
+    if (paragraphElement) fileIndex = Number(paragraphElement.dataset.index);
+  } else if (tab.position) {
+    const current = parentElement.closest(".current-paragraph");
+    const parts = tab.paragraphParts[tab.position.orderList[tab.position.index]] || [];
+    if (current) {
+      const partElements = Array.from(current.querySelectorAll(":scope > .paragraph-part"));
+      const partElement = parentElement.closest(".paragraph-part");
+      if (partElements.length === parts.length && parts.length > 1 && partElement) {
+        paragraphElement = partElement;
+        fileIndex = parts[partElements.indexOf(partElement)];
+      } else if (parts.length === 1) {
+        paragraphElement = current;
+        fileIndex = parts[0];
+      }
+    }
+  }
+  if (!paragraphElement || !Number.isInteger(fileIndex)) return null;
+  // Where the word starts in the paragraph's displayed text: the length of the text before it. (A clicked word's mark
+  // starts inside a text node; an underlined word's mark starts at its underline element. This works for both.)
+  if (!paragraphElement.contains(node)) return null;
+  const textBefore = document.createRange();
+  textBefore.setStart(paragraphElement, 0);
+  textBefore.setEnd(studyRange.startContainer, studyRange.startOffset);
+  const displayedStart = textBefore.toString().length;
+  const word = studyRange.toString().trim();
+  const occurrence = wholeWordMatches(paragraphElement.textContent, word).filter(start => start < displayedStart).length;
+  return { fileIndex, word, occurrence };
+}
+
+/** The start of every whole-word occurrence of a word in a text. */
+function wholeWordMatches(text, word) {
+  if (!word) return [];
+  const pattern = new RegExp("(?<![\\p{L}\\p{M}\\p{N}])" + word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\p{L}\\p{M}\\p{N}])", "gu");
+  return Array.from(text.matchAll(pattern), match => match.index);
+}
+
+/**
+ * Finds the marked word in an editor's text: paragraphOffset is the editor's first paragraph's index in the file.
+ * Returns {start, end} in the editor's text, or null.
+ */
+function markedWordInEditorText(tab, editorText, paragraphOffset, place) {
+  if (!place) return null;
+  const paragraph = splitIntoParagraphRanges(editorText)[place.fileIndex - paragraphOffset];
+  if (!paragraph) return null;
+  const rawParagraph = editorText.slice(paragraph.start, paragraph.end);
+  const starts = wholeWordMatches(textAsChecked(tab, rawParagraph), place.word);   // markdown symbols masked, offsets kept
+  if (!starts.length) return null;
+  const start = paragraph.start + starts[Math.min(place.occurrence, starts.length - 1)];
+  return { start, end: start + place.word.length };
+}
+
 function startEditing() {
   const tab = selectedTab();
   if (!state.isReading || state.editing || !tab || !tab.file) return;
   if (tab.readingProblem) { setStatus("This file can't be changed right now: " + tab.readingProblem.message, true); return; }
   if (tab.isEpub) { setStatus("EPUB books are read-only, so they can't be edited here."); return; }
-  if (isContinuous(tab)) { startEditingWholeFile(tab); return; }
+  const wordPlace = markedWordPlace(tab);   // a clicked (highlighted) word gets selected in the editor
+  if (isContinuous(tab)) { startEditingWholeFile(tab, wordPlace); return; }
   let paragraphIndex = null;        // Chunked: the screen being edited
   const continuousParagraph = null;
   let firstFileParagraph, lastFileParagraph;
@@ -4115,20 +4334,25 @@ function startEditing() {
   setStatus("");
   renderReadingView(tab);
   const editor = document.querySelector(".paragraph-editor");
-  if (editor) editor.setSelectionRange(editor.value.length, editor.value.length);
+  if (!editor) return;
+  const wordInEditor = markedWordInEditorText(tab, editor.value, firstFileParagraph, wordPlace);
+  if (wordInEditor) editor.setSelectionRange(wordInEditor.start, wordInEditor.end);
+  else editor.setSelectionRange(editor.value.length, editor.value.length);
 }
 
 /**
  * Continuous: the whole file opens in one editor, with the cursor at the start of the paragraph that was at the
  * top of the window, scrolled to the same place. Esc saves the file; reading goes on at the cursor's paragraph.
  */
-function startEditingWholeFile(tab) {
+function startEditingWholeFile(tab, wordPlace = null) {
+  stopAutoScroll();
   const originalText = tab.file.text.replace(/\r\n?/g, "\n");
   const topParagraph = paragraphToEditInContinuousView() ?? 0;
   const ranges = splitIntoParagraphRanges(originalText);
-  const caret = ranges[topParagraph] ? ranges[topParagraph].start : 0;
+  const wordInEditor = markedWordInEditorText(tab, originalText, 0, wordPlace);
+  const caret = wordInEditor ? wordInEditor.start : ranges[topParagraph] ? ranges[topParagraph].start : 0;
   state.editing = { tab, paragraphIndex: null, continuousParagraph: null, wholeFile: true, start: 0, end: tab.file.text.length,
-                    originalText, draft: originalText, caret, error: "", isSaving: false };
+                    originalText, draft: originalText, caret, selectionEnd: wordInEditor ? wordInEditor.end : null, error: "", isSaving: false };
   tellServerAboutEditing(true);
   setStatus("");
   renderReadingView(tab);
@@ -4183,7 +4407,9 @@ function renderWholeFileEditor(tab) {
   const editorTop = editor.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
   scroller.scrollTop = Math.max(editorTop + caretTopInEditor(editor, caret) - 24, 0);
   editor.focus({ preventScroll: true });
-  editor.setSelectionRange(caret, caret);
+  const selectionEnd = state.editing.selectionEnd;
+  editor.setSelectionRange(caret, Number.isInteger(selectionEnd) && selectionEnd > caret ? Math.min(selectionEnd, editor.value.length) : caret);
+  state.editing.selectionEnd = null;   // only when the editor first opens
 }
 
 /** Continuous: the paragraph at the top of the window, or the next one when less than half of it still shows. */
@@ -4478,7 +4704,7 @@ function renderContinuousView(tab) {
   const progressFill = createElement("div", { className: "reading-progress-fill" });
   const progressFacts = createElement("div", { className: "progress-facts" });
   const progressArea = createElement("div", { className: "progress-area" }, [
-    createElement("div", { className: "reading-progress-track" }, progressFill),
+    createElement("div", { className: "auto-scroll-row" }, [buildAutoScrollControls(tab), createElement("div", { className: "reading-progress-track" }, progressFill)]),
     progressFacts,
   ]);
   contentColumn.append(createElement("div", { className: "reading-view" }, [scroller, progressArea]));
@@ -4515,8 +4741,7 @@ function renderContinuousView(tab) {
   let placeSaveTimer = null;
   scroller.addEventListener("scroll", () => {
     if (!placeFrame) placeFrame = requestAnimationFrame(() => { placeFrame = 0; updatePlace(); renderTabBarBadgeOnly(tab); });
-    clearTimeout(placeSaveTimer);
-    placeSaveTimer = setTimeout(scheduleSessionSave, 300);
+    if (!placeSaveTimer) placeSaveTimer = setTimeout(() => { placeSaveTimer = null; scheduleSessionSave(); }, 500);
   });
   // Back to where the reading was (after the bar below has its text, so the text area has its final height).
   const savedPlace = tab.continuousPosition ? { ...tab.continuousPosition } : null;
@@ -4540,6 +4765,134 @@ function renderTabBarBadgeOnly(tab) {
   const badge = document.querySelector(".clip-tab.selected .tab-badge:not(.problem)");
   if (badge) badge.textContent = `${Math.round(readingFraction(tab) * 100)}%`;
   else renderTabBar();
+}
+
+// ---------------------------------------------------------------- auto scroll (Continuous mode)
+
+/**
+ * Scrolls the text slowly and steadily from where it is, at a speed in lines per minute (so it fits any text size).
+ * Scrolling yourself while it runs moves the place it goes on from. It waits while the Study panel is open,
+ * goes on into the next chapter of a book, and stops at the end of a text or when the reading pauses.
+ */
+const autoScroll = { isRunning: false, frame: 0, lastTime: 0, position: null, writtenTop: 0, scroller: null, wheelUntil: 0 };
+document.addEventListener("wheel", () => { autoScroll.wheelUntil = performance.now() + 250; }, { passive: true, capture: true });
+
+function buildAutoScrollControls(tab) {
+  const speedValue = createElement("span", { className: "auto-scroll-value", text: `${tab.autoScrollSpeed} lines/min` });
+  const speedSlider = createElement("input", { type: "range", min: "2", max: "50", step: "1", value: String(Math.min(tab.autoScrollSpeed, 50)),
+    title: "Auto scroll speed, in lines per minute", "aria-label": "Auto scroll speed" });
+  const showFill = () => speedSlider.style.setProperty("--fill", `${((Number(speedSlider.value) - 2) / 48) * 100}%`);
+  showFill();
+  speedSlider.addEventListener("input", () => {
+    showFill();
+    tab.autoScrollSpeed = Number(speedSlider.value);
+    state.configuration.lastAutoScrollSpeed = tab.autoScrollSpeed;
+    speedValue.textContent = `${tab.autoScrollSpeed} lines/min`;
+    scheduleSessionSave();
+  });
+  speedSlider.addEventListener("change", () => speedSlider.blur());   // the keys go back to the reading
+  return createElement("div", { className: "auto-scroll-controls slider-field" }, [
+    createElement("button", { id: "auto-scroll-button", className: "small" + (autoScroll.isRunning ? " running" : ""), text: autoScroll.isRunning ? "❚❚ Stop scrolling" : "▶ Auto scroll",
+      title: "Scroll the text slowly by itself (A)", disabled: Boolean(state.study), onClick: toggleAutoScroll }),
+    speedSlider,
+    speedValue,
+  ]);
+}
+
+function updateAutoScrollButton() {
+  const button = element("auto-scroll-button");
+  if (!button) return;
+  button.textContent = autoScroll.isRunning ? "❚❚ Stop scrolling" : "▶ Auto scroll";
+  button.classList.toggle("running", autoScroll.isRunning);
+  button.disabled = Boolean(state.study);   // auto scroll waits while the Study panel is open
+}
+
+function toggleAutoScroll() {
+  if (state.study) return;   // greyed out while the Study panel is open
+  if (autoScroll.isRunning) stopAutoScroll(); else startAutoScroll();
+}
+
+function startAutoScroll() {
+  const tab = selectedTab();
+  if (!state.isReading || !isContinuous(tab) || state.editing) return;
+  autoScroll.isRunning = true;
+  autoScroll.lastTime = 0;
+  autoScroll.position = null;
+  updateAutoScrollButton();
+  cancelAnimationFrame(autoScroll.frame);
+  autoScroll.frame = requestAnimationFrame(autoScrollStep);
+}
+
+/**
+ * The browser scrolls by whole pixels only, so a slow scroll would move in visible one-pixel jumps. Auto scroll
+ * therefore scrolls by whole pixels and shifts the text by the leftover fraction of a pixel, so it moves smoothly.
+ */
+function setAutoScrollFraction(scroller, fraction) {
+  const column = scroller && scroller.querySelector(".continuous-column");
+  if (!column) return;
+  column.classList.toggle("auto-scrolling", autoScroll.isRunning);
+  column.style.transform = fraction ? `translateY(${(-fraction).toFixed(3)}px)` : "";
+}
+
+function stopAutoScroll() {
+  autoScroll.isRunning = false;
+  setAutoScrollFraction(document.querySelector(".continuous-scroll"), 0);
+  cancelAnimationFrame(autoScroll.frame);
+  autoScroll.frame = 0;
+  updateAutoScrollButton();
+}
+
+function autoScrollStep(now) {
+  autoScroll.frame = 0;
+  if (!autoScroll.isRunning) return;
+  const tab = selectedTab();
+  const scroller = document.querySelector(".continuous-scroll");
+  if (!state.isReading || !tab || !isContinuous(tab) || state.editing || !scroller) { stopAutoScroll(); return; }
+  if (state.study) {   // reading a word in the Study panel: wait
+    setAutoScrollFraction(scroller, 0);
+    autoScroll.position = null;
+    autoScroll.lastTime = 0;
+    autoScroll.frame = requestAnimationFrame(autoScrollStep);
+    return;
+  }
+  // A key glide or the wheel/trackpad is moving the text: wait for it, then go on from where it stopped
+  // (two movers would fight, and writing the place would cut the browser's own wheel animation short).
+  if ((keyScroll.frame && keyScroll.scroller === scroller) || now < autoScroll.wheelUntil) {
+    setAutoScrollFraction(scroller, 0);
+    autoScroll.position = null;
+    autoScroll.lastTime = now;
+    autoScroll.frame = requestAnimationFrame(autoScrollStep);
+    return;
+  }
+  // A new chapter, or scrolled by hand (even a little): go on from where the text is now.
+  if (autoScroll.scroller !== scroller || autoScroll.position === null || Math.abs(scroller.scrollTop - autoScroll.writtenTop) > 1) {
+    autoScroll.scroller = scroller;
+    autoScroll.position = scroller.scrollTop;
+    setAutoScrollFraction(scroller, 0);
+  }
+  const seconds = autoScroll.lastTime ? Math.min(now - autoScroll.lastTime, 100) / 1000 : 0;
+  autoScroll.lastTime = now;
+  const lineHeight = (parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--reading-size")) || 30) * 1.5;
+  const maxTop = scroller.scrollHeight - scroller.clientHeight;
+  if (autoScroll.position >= maxTop - 1) {
+    if (tab.isEpub && tab.continuousPosition) {
+      const sectionIndex = chapterAt(tab, tab.continuousPosition.paragraph);
+      if (tab.chapters[sectionIndex + 1]) {
+        goToSection(tab, sectionIndex + 1, false);
+        autoScroll.position = null;
+        autoScroll.frame = requestAnimationFrame(autoScrollStep);
+        return;
+      }
+    }
+    stopAutoScroll();
+    setStatus("Auto scroll reached the end.");
+    return;
+  }
+  autoScroll.position = Math.min(autoScroll.position + (tab.autoScrollSpeed || 20) * lineHeight / 60 * seconds, maxTop);
+  scroller.scrollTop = Math.floor(autoScroll.position);
+  autoScroll.writtenTop = scroller.scrollTop;   // as the browser rounded it
+  setAutoScrollFraction(scroller, Math.max(0, Math.min(autoScroll.position - autoScroll.writtenTop, 1)));
+  autoScroll.frame = requestAnimationFrame(autoScrollStep);
 }
 
 /** Scrolls the continuous text: by a few lines, by a page, or to the start or end. */
@@ -4649,7 +5002,7 @@ function renderReadingView(tab) {
         createElement("strong", { text: `About ${formatDuration(secondsLeft)} left` }),
         ` · ${Math.round(speedForEstimate)} words/min${recentSpeed ? ` (last ${Math.min(PARAGRAPHS_FOR_SPEED, reading.records.length)} paragraph${Math.min(PARAGRAPHS_FOR_SPEED, reading.records.length) === 1 ? "" : "s"})` : " (last time)"}`,
       ]),
-      createElement("span", { className: "key-hints" }, [createElement("kbd", { text: "Space" }), " next · ", createElement("kbd", { text: "⌫" }), " back · ", createElement("kbd", { text: "1–3" }), " rate · ", createElement("kbd", { text: "E" }), " edit · ", createElement("kbd", { text: "P" }), " pause"]),
+      createElement("span", { className: "key-hints" }, [createElement("kbd", { text: "Space" }), createElement("kbd", { text: "↓" }), " next · ", createElement("kbd", { text: "⌫" }), createElement("kbd", { text: "↑" }), " back · ", createElement("kbd", { text: "1–3" }), " rate · ", createElement("kbd", { text: "E" }), " edit · ", createElement("kbd", { text: "P" }), " pause"]),
     ]),
   ]);
   contentColumn.append(createElement("div", { className: "reading-view" }, [readingScroll, progressArea]));
@@ -4768,7 +5121,8 @@ document.addEventListener("keydown", keyboardEvent => {
     return;
   }
   const isTyping = keyboardEvent.target.closest && keyboardEvent.target.closest("input:not([type=range]), select, textarea");
-  if (keyboardEvent.target.matches && keyboardEvent.target.matches("input[type=range]") && (keyboardEvent.key === " " || keyboardEvent.key === "Backspace")) keyboardEvent.target.blur();
+  const isParagraphKey = [" ", "Backspace"].includes(keyboardEvent.key) || (state.isReading && keyboardEvent.key.startsWith("Arrow"));
+  if (keyboardEvent.target.matches && keyboardEvent.target.matches("input[type=range]") && isParagraphKey) keyboardEvent.target.blur();
   if (isTyping || keyboardEvent.metaKey || keyboardEvent.ctrlKey || keyboardEvent.altKey) return;
   const key = keyboardEvent.key;
   if (key === "p" || key === "P") { keyboardEvent.preventDefault(); if (state.isReading) stopReading(); else startReading(); return; }
@@ -4777,15 +5131,17 @@ document.addEventListener("keydown", keyboardEvent => {
     if (key in continuousKeys) { keyboardEvent.preventDefault(); scrollContinuous(continuousKeys[key], keyboardEvent.repeat); return; }
     if (key === " ") { keyboardEvent.preventDefault(); scrollContinuous(keyboardEvent.shiftKey ? "pageUp" : "pageDown", keyboardEvent.repeat); return; }
     if (key === "e" || key === "E") { keyboardEvent.preventDefault(); startEditing(); return; }
+    if ((key === "a" || key === "A") && !keyboardEvent.repeat) { keyboardEvent.preventDefault(); toggleAutoScroll(); return; }
     if (["1", "2", "3", "Backspace"].includes(key)) {
       keyboardEvent.preventDefault();
       if (key !== "Backspace") setStatus("Rating works in Chunked mode.");
       return;
     }
   }
-  if (key === " " && state.isReading) { keyboardEvent.preventDefault(); if (!keyboardEvent.repeat) goToNextParagraph(); }
+  // Chunked: Space, ↓ and → go to the next paragraph; Backspace, ↑ and ← to the previous one.
+  if ((key === " " || key === "ArrowDown" || key === "ArrowRight") && state.isReading) { keyboardEvent.preventDefault(); if (!keyboardEvent.repeat) goToNextParagraph(); }
   else if ((key === "e" || key === "E") && state.isReading) { keyboardEvent.preventDefault(); startEditing(); }
-  else if (key === "Backspace" && state.isReading) { keyboardEvent.preventDefault(); goToPreviousParagraph(); }
+  else if ((key === "Backspace" || key === "ArrowUp" || key === "ArrowLeft") && state.isReading) { keyboardEvent.preventDefault(); goToPreviousParagraph(); }
   else if ((key === "1" || key === "2" || key === "3") && state.isReading) { keyboardEvent.preventDefault(); if (!keyboardEvent.repeat) rateCurrentParagraph(Number(key)); }
   else if (key === "f" || key === "F") { keyboardEvent.preventDefault(); setFullscreen(!state.isFullscreen); }
   else if (key === "h" || key === "H") { keyboardEvent.preventDefault(); setUiHidden(!state.uiHidden); }
